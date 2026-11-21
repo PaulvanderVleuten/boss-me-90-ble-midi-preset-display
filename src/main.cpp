@@ -32,11 +32,21 @@ void touch_calibrate();
 void webSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length);
 void handleRoot();
 void savePatchesToFlash();
+void buttonTask(void *pvParameters);
 
-/////////////////GPIO CONFIGURATION//////////////////////////
+/////////////////BUTTON GPIO CONFIGURATION//////////////////////////
 #define BUTTON_PREV_PIN 1  // patch preselect Previous button
 #define BUTTON_NEXT_PIN   2  // patch preselect Next button
 #define BUTTON_SEND_PIN 3  // Send button -> send preselect patch to ME-90
+//Control_surface reading and debouncing physical push buttons
+AH::Button btnPrev{BUTTON_PREV_PIN};
+AH::Button btnNext{BUTTON_NEXT_PIN};
+AH::Button btnSend{BUTTON_SEND_PIN};
+//Event flags triggered by Core 0 FreeRTOS task
+volatile bool prevButtonPressed = false;
+volatile bool nextButtonPressed = false;
+volatile bool sendButtonPressed = false;
+
 
 ////////VARIABLE DECLARATIONS///////////////////////////////
 TFT_eSPI tft = TFT_eSPI();
@@ -88,7 +98,7 @@ WebSocketsServer webSocket = WebSocketsServer(81);
 
 //!!!!!!!!!!!!!!!!!!TOUCH CALIBRATION !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 #define CALIBRATION_FILE "/TouchCalData"
-#define REPEAT_CAL false        // To recalibrate make it "true" , when done turn it back to "false" and upload again.
+#define REPEAT_CAL false        // To recalibrate make it "true" , when done turn it back to "false" and upload again
 //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 /////////////// SysEx //////////////////////////////////
@@ -378,6 +388,10 @@ void onSysExMessage(MIDI_Interface & /*interface*/, SysExMessage message) overri
 MyMIDICallbacks myMIDIhandler; // Global instance
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+
+
+ 
+
 // SETUP 
 void setup() {
     
@@ -400,12 +414,7 @@ void setup() {
     if (!LittleFS.begin(true)) { // check if LittleFS is loaded
         return;
     }
-
-    // INITIALIZE GPIO PINs 
-    pinMode(BUTTON_PREV_PIN, INPUT_PULLUP);
-    pinMode(BUTTON_NEXT_PIN,   INPUT_PULLUP);
-    pinMode(BUTTON_SEND_PIN, INPUT_PULLUP);
-   
+    
     loadPatchesFromFlash(); 
 
     tft.init();
@@ -456,9 +465,17 @@ void setup() {
     midi.setCallbacks(myMIDIhandler); 
     Control_Surface.begin();  
     
-    
-   
-    
+  // Start background FreeRTOS task for HARDWARE BUTTONS on Core 0
+    xTaskCreatePinnedToCore(
+        buttonTask,
+        "StompboxTask",
+        2048,
+        NULL,
+        1,
+        NULL,
+        0
+    );
+
 }
 
 //  LOOP 
@@ -466,12 +483,11 @@ void loop() {
     server.handleClient();
     webSocket.loop();
     Control_Surface.loop();
-
-    
+ 
     // Background Checking BLE MIDI for available midi
     if (newMidiMessageAvailable) {
         newMidiMessageAvailable = false; // Reset the flag immediately
-        preselectedMidiProgram = latestMidiProgram; // Sync staged patch with ME-90 active patch!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+        preselectedMidiProgram = latestMidiProgram; // Sync staged patch with ME-90 active patch
         renderNewPatch(latestMidiProgram, false); // Draw inside the main thread stack ( MIDI is Fast)
     }
 
@@ -489,40 +505,37 @@ void loop() {
         lastStatus = currentStatus;
         updateWiFiIcon();
     } 
-    
-        //HARDWARE GPIO PROCESSING 
+ 
+    // HARDWARE BUTTONS PROCESSING (Triggered by background FreeRTOS task)
     if (!showWifiSetupUI) {
-        
-        // 1. Physical DOWN button click handler
-        if (digitalRead(BUTTON_PREV_PIN) == LOW) {
+        if (prevButtonPressed) {
+            prevButtonPressed = false;
             if (preselectedMidiProgram > 0) {
                 preselectedMidiProgram--;
             } else {
                 preselectedMidiProgram = TOTAL_PATCHES - 1;
             }
-            renderNewPatch(preselectedMidiProgram, true); 
-            delay(250); // Debounce
+            renderNewPatch(preselectedMidiProgram, true);
         }
 
-        // 2. Physical UP button click handler
-        if (digitalRead(BUTTON_NEXT_PIN) == LOW) {
+        if (nextButtonPressed) {
+            nextButtonPressed = false;
             if (preselectedMidiProgram < TOTAL_PATCHES - 1) {
                 preselectedMidiProgram++;
             } else {
                 preselectedMidiProgram = 0;
             }
-            renderNewPatch(preselectedMidiProgram, true); 
-            delay(250); // Debounce
+            renderNewPatch(preselectedMidiProgram, true);
         }
 
-        // 3. Physical SEND button click handler
-        if (digitalRead(BUTTON_SEND_PIN) == LOW) {
+        if (sendButtonPressed) {
+            sendButtonPressed = false;
             midi.triggerHardwareChange(preselectedMidiProgram);
             latestMidiProgram = preselectedMidiProgram;
             renderNewPatch(latestMidiProgram, false);
-            delay(300); // Debounce
         }
-      }
+    }
+    
   // Contextual UI Processing
     if (showWifiSetupUI) {
         handleTouch();
@@ -530,7 +543,6 @@ void loop() {
         handleMainScreenTouch();
     }
     
-
 }
 
 /////////////////////////////////////////////////////// FUNCTIONS///////////////////////////////////////////////////
@@ -1179,6 +1191,58 @@ void handleRoot() {
     server.send(200, "text/html", HTML_CONTENT);
 }
 
+//HARDWARE BUTTONS 
+
+void buttonTask(void *pvParameters) {
+    btnPrev.begin();
+    btnNext.begin();
+    btnSend.begin();
+
+    const unsigned long HOLD_DELAY_MS =800;      // Wait 800ms before auto-scrolling starts
+    const unsigned long SCROLL_INTERVAL_MS = 150; // Step every 150ms while held (~6.6 patches/sec)
+
+    unsigned long lastPrevScrollTime = 0;
+    unsigned long lastNextScrollTime = 0;
+
+    for (;;) {
+        AH::Button::State prevState = btnPrev.update();
+        AH::Button::State nextState = btnNext.update();
+        AH::Button::State sendState = btnSend.update();
+
+        if (!showWifiSetupUI) {
+            unsigned long now = millis();
+
+            // PREVIOUS BUTTON (Tap + Hold-to-Scroll)
+            if (prevState == AH::Button::Falling) {
+                prevButtonPressed = true;
+                lastPrevScrollTime = now;
+            } else if (prevState == AH::Button::Pressed && btnPrev.stableTime() >= HOLD_DELAY_MS) {
+                if (now - lastPrevScrollTime >= SCROLL_INTERVAL_MS) {
+                    prevButtonPressed = true;
+                    lastPrevScrollTime = now;
+                }
+            }
+
+            // NEXT BUTTON (Tap + Hold-to-Scroll)
+            if (nextState == AH::Button::Falling) {
+                nextButtonPressed = true;
+                lastNextScrollTime = now;
+            } else if (nextState == AH::Button::Pressed && btnNext.stableTime() >= HOLD_DELAY_MS) {
+                if (now - lastNextScrollTime >= SCROLL_INTERVAL_MS) {
+                    nextButtonPressed = true;
+                    lastNextScrollTime = now;
+                }
+            }
+
+            // SEND BUTTON (Single Press Only)
+            if (sendState == AH::Button::Falling) {
+                sendButtonPressed = true;
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10)); // 10ms polling interval
+    }
+}
 
 //TOUCH CALIBRATE
 void touch_calibrate() {
