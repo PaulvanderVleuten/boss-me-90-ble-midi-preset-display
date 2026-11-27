@@ -22,7 +22,7 @@ The **BOSS ME-90** is an incredible processor, but its built-in 2-digit 7-segmen
 * **Stage Color-Coding:** Color-code patches (e.g., green for rhythm, red for lead) for quick visual cues during live performance.
 * **Three button patch preselection: Preselect a patch with PREVIOUS- NEXT buttons and pusch SEND when you need it.**
 
-
+![Foot Pedal](images/foot-pedal.jpg)
 ---
 
 ## 🛠️ Project Overview & Interface
